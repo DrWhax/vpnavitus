@@ -1,0 +1,30 @@
+# AppArmor profile for vpnavitus.
+#
+# On Ubuntu 24.04+ (and derivatives) the sysctl
+# `kernel.apparmor_restrict_unprivileged_userns=1` confines any process that
+# creates an unprivileged user namespace to the restrictive `unprivileged_userns`
+# profile, which denies the mount/netlink/uid-map operations vpnavitus needs.
+#
+# This path-attached profile lets vpnavitus create its setup user namespace and
+# is otherwise unconfined. AppArmor exec fallback can preserve this label in a
+# launched command, so the exception is not by itself a child sandbox.
+# vpnavitus applies no_new_privs and seccomp before command execution to deny
+# nested user namespaces and setns; strict mode also denies AF_UNIX sockets.
+#
+# Install:
+#   sudo install -m644 packaging/apparmor/vpnavitus /etc/apparmor.d/vpnavitus
+#   sudo apparmor_parser -r -W /etc/apparmor.d/vpnavitus
+#
+# Adjust the profile-attachment path below to match where the binary is
+# installed (default assumes /usr/bin/vpnavitus).
+
+abi <abi/4.0>,
+
+include <tunables/global>
+
+profile vpnavitus /usr/bin/vpnavitus flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides.
+  include if exists <local/vpnavitus>
+}

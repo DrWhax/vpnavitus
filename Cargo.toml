@@ -1,0 +1,54 @@
+[package]
+name = "vpnavitus"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Isolate applications behind a fail-closed userspace WireGuard tunnel using Linux namespaces"
+repository = "https://github.com/drwhax/vpnavitus"
+keywords = ["wireguard", "vpn", "namespaces", "privacy", "kill-switch"]
+categories = ["command-line-utilities", "network-programming"]
+rust-version = "1.80"
+
+# The reference `oniux` crate lives in a nested directory with its own manifest.
+# Exclude it so this crate is not treated as a workspace containing it.
+[workspace]
+exclude = ["oniux"]
+
+[dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Namespaces, mounts, uid maps, clone(2), waitpid. Versions matched to oniux.
+nix = { version = "0.31", features = ["sched", "process", "fs", "mount", "user", "signal"] }
+# Capability dropping.
+caps = "0.5"
+# SCM_RIGHTS fd passing over the UnixDatagram socketpair.
+sendfd = "0.4"
+# TUN device creation uses a direct /dev/net/tun + TUNSETIFF wrapper.
+# Ephemeral resolv.conf.
+tempfile = "3"
+
+# Hand-rolled rtnetlink (ephemeral per-op sockets, no lingering privileged fd).
+# Versions matched to oniux, whose netlink code we port.
+netlink-sys = "0.8"
+netlink-packet-core = "0.8"
+netlink-packet-route = "0.32"
+
+# Userspace WireGuard datapath (Noise state machine). `neptun` is a drop-in alternative.
+boringtun = "0.7"
+# Event loop for the datapath. Tunn is synchronous, so no async runtime is needed.
+mio = { version = "1", features = ["os-poll", "os-ext", "net"] }
+# WireGuard key material.
+base64 = "0.22"
+
+# netlink-packet-core 0.8.2 still depends on the archived `paste` proc macro.
+# This source-identical local patch aliases its maintained successor `pastey`.
+[patch.crates-io]
+netlink-packet-core = { path = "vendor/netlink-packet-core" }
+
+[profile.release]
+lto = true
+opt-level = "s"
