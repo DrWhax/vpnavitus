@@ -15,6 +15,8 @@ use nix::libc;
 use nix::sys::signal::Signal;
 use nix::unistd::Uid;
 
+use crate::netns::handles;
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub holder_pid: i32,
@@ -23,9 +25,22 @@ pub struct State {
     pub daemon_start_time: u64,
     /// Inode of the holder's network namespace, recorded at `up` time.
     pub netns_id: u64,
+    /// New-format sessions pin namespace descriptors in the daemon. Legacy
+    /// records remain readable for safe teardown, but are never accepted by exec.
+    pub namespaces: Option<handles::Records>,
     /// Whether this session deliberately exposes host pathname UNIX sockets.
     pub share_host_sockets: bool,
+    pub share_ipc: bool,
     pub endpoint: String,
+}
+
+impl State {
+    pub fn holder_netns_check(&self) -> Option<u64> {
+        // Nondumpable holders deny /proc/<holder>/ns traversal. Their immutable
+        // process identity is checked with start time + pidfd; exec separately
+        // verifies every daemon-pinned namespace's type and recorded inode.
+        self.namespaces.is_none().then_some(self.netns_id)
+    }
 }
 
 /// A stable handle to one verified process.
@@ -39,6 +54,13 @@ pub struct SessionLock {
 }
 
 impl ProcessHandle {
+    pub fn ensure_running(&self) -> Result<()> {
+        if pidfd_has_exited(&self.pidfd)? {
+            bail!("verified process exited during namespace acquisition");
+        }
+        Ok(())
+    }
+
     pub fn send_signal(&self, signal: Signal) -> Result<()> {
         let rc = unsafe {
             libc::syscall(
@@ -311,8 +333,12 @@ pub fn write_state(name: &str, state: &State) -> Result<()> {
     if state.endpoint.contains(['\n', '\r']) {
         bail!("endpoint contains a line break");
     }
+    let namespaces = state
+        .namespaces
+        .as_ref()
+        .ok_or_else(|| anyhow!("cannot publish a session without pinned namespaces"))?;
     let dir = ensure_dir(name)?;
-    let body = format!(
+    let mut body = format!(
         "holder_pid={}\nholder_start_time={}\ndaemon_pid={}\ndaemon_start_time={}\nnetns_id={}\nshare_host_sockets={}\nendpoint={}\n",
         state.holder_pid,
         state.holder_start_time,
@@ -322,6 +348,22 @@ pub fn write_state(name: &str, state: &State) -> Result<()> {
         u8::from(state.share_host_sockets),
         state.endpoint,
     );
+    let fds = namespaces
+        .fds
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let inodes = namespaces
+        .inodes
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    body.push_str(&format!(
+        "format_version=2\nshare_ipc={}\nnamespace_fds={fds}\nnamespace_inodes={inodes}\n",
+        u8::from(state.share_ipc),
+    ));
     let temp = dir.join(format!("state.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&temp);
     let mut file = OpenOptions::new()
@@ -364,6 +406,22 @@ pub fn read_state(name: &str) -> Result<State> {
 
     let mut text = String::new();
     open_state_file(name)?.read_to_string(&mut text)?;
+    parse_state(name, &text)
+}
+
+fn parse_values<T: std::str::FromStr>(value: &str, field: &str) -> Result<[T; handles::COUNT]> {
+    let values = value
+        .split(',')
+        .map(|part| part.parse().map_err(|_| anyhow!("invalid {field}")))
+        .collect::<Result<Vec<_>>>()?;
+    values.try_into().map_err(|_| anyhow!("incomplete {field}"))
+}
+
+fn parse_state(name: &str, text: &str) -> Result<State> {
+    let mut format_version = 0;
+    let mut namespace_fds = None;
+    let mut namespace_inodes = None;
+    let mut share_ipc = None;
     let mut holder_pid = 0;
     let mut holder_start_time = 0;
     let mut daemon_pid = 0;
@@ -374,6 +432,20 @@ pub fn read_state(name: &str) -> Result<State> {
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('=') {
             match key {
+                "format_version" => {
+                    format_version = value
+                        .parse::<u32>()
+                        .context("invalid state format version")?
+                }
+                "namespace_fds" => namespace_fds = Some(parse_values::<i32>(value, key)?),
+                "namespace_inodes" => namespace_inodes = Some(parse_values::<u64>(value, key)?),
+                "share_ipc" => {
+                    share_ipc = match value {
+                        "0" => Some(false),
+                        "1" => Some(true),
+                        _ => bail!("invalid share_ipc policy"),
+                    }
+                }
                 "holder_pid" => holder_pid = value.parse().unwrap_or(0),
                 "holder_start_time" => holder_start_time = value.parse().unwrap_or(0),
                 "daemon_pid" => daemon_pid = value.parse().unwrap_or(0),
@@ -403,13 +475,33 @@ pub fn read_state(name: &str) -> Result<State> {
             "session `{name}` state is incomplete or predates the hardened format; remove and recreate it"
         );
     }
+    let namespaces = match format_version {
+        0 if namespace_fds.is_none() && namespace_inodes.is_none() && share_ipc.is_none() => None,
+        2 => {
+            let fds =
+                namespace_fds.ok_or_else(|| anyhow!("missing pinned namespace descriptors"))?;
+            let inodes =
+                namespace_inodes.ok_or_else(|| anyhow!("missing pinned namespace identities"))?;
+            if fds.iter().any(|fd| *fd < 3)
+                || inodes.contains(&0)
+                || inodes[handles::NET] != netns_id
+                || share_ipc.is_none()
+            {
+                bail!("invalid pinned namespace state");
+            }
+            Some(handles::Records { fds, inodes })
+        }
+        _ => bail!("unsupported or incomplete session state format; recreate the session"),
+    };
     Ok(State {
         holder_pid,
         holder_start_time,
         daemon_pid,
         daemon_start_time,
         netns_id,
+        namespaces,
         share_host_sockets: share_host_sockets.unwrap_or(false),
+        share_ipc: share_ipc.unwrap_or(false),
         endpoint,
     })
 }
@@ -485,4 +577,50 @@ pub fn list_sessions() -> Result<Vec<(String, State)>> {
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEGACY: &str = "holder_pid=10\nholder_start_time=1\ndaemon_pid=11\ndaemon_start_time=2\nnetns_id=22\nshare_host_sockets=0\nendpoint=127.0.0.1:51820\n";
+    const PINNED: &str = "format_version=2\nshare_ipc=0\nnamespace_fds=3,4,5,6,7,8\nnamespace_inodes=11,22,33,44,55,66\n";
+
+    #[test]
+    fn legacy_state_is_identifiable_for_teardown_only() {
+        let state = parse_state("test", LEGACY).expect("legacy identity record");
+        assert!(state.namespaces.is_none());
+        assert_eq!(state.holder_netns_check(), Some(22));
+    }
+
+    #[test]
+    fn pinned_state_has_complete_namespace_identities() {
+        let state = parse_state("test", &format!("{LEGACY}{PINNED}")).expect("pinned state");
+        assert_eq!(
+            state.namespaces.as_ref().expect("handles").inodes[handles::NET],
+            22
+        );
+        assert_eq!(state.holder_netns_check(), None);
+        assert!(!state.share_ipc);
+    }
+
+    #[test]
+    fn incomplete_or_inconsistent_pinned_state_is_rejected() {
+        assert!(parse_state("test", &format!("{LEGACY}format_version=2\n")).is_err());
+        assert!(parse_state(
+            "test",
+            &format!("{LEGACY}{PINNED}").replace("11,22,33", "11,99,33")
+        )
+        .is_err());
+        assert!(parse_state(
+            "test",
+            &format!("{LEGACY}{PINNED}").replace("3,4,5,6,7,8", "3,4")
+        )
+        .is_err());
+        assert!(parse_state(
+            "test",
+            &format!("{LEGACY}{PINNED}").replace("format_version=2", "format_version=3")
+        )
+        .is_err());
+    }
 }

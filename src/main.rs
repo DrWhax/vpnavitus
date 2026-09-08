@@ -44,13 +44,15 @@ mod session;
 mod wg;
 
 use config::Config;
-use netns::{mount, netlink, tun, user};
+use netns::{handles, mount, netlink, tun, user};
 
 const STACK_SIZE: usize = 8 * 1024 * 1024;
 const LOOPBACK_DEVICE: &str = "lo";
 const DEVICE_NAME: &str = "wg0";
 const DEFAULT_MTU: u32 = 1420;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SETUP_ERROR: usize = 4096;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -144,6 +146,7 @@ enum ChildMode {
 struct Spawned {
     pid: Pid,
     tun_fd: OwnedFd,
+    namespaces: handles::Handles,
     child_sock: UnixDatagram,
 }
 
@@ -166,70 +169,102 @@ fn child_main(
     iso: &IsoArgs,
     mode: &ChildMode,
 ) -> Result<i32> {
-    // These mounts define the containment boundary. Continuing with the host's
-    // mount propagation or procfs view would silently weaken the jail.
-    let runtime_root = session::runtime_root();
-    mount::init_namespace().context("making the mount namespace private")?;
-    mount::procfs(Path::new("/proc")).context("mounting namespace-local procfs")?;
+    let prepared = (|| -> Result<(OwnedFd, handles::Handles, Option<NamedTempFile>)> {
+        // These mounts define the containment boundary. Continuing with the host's
+        // mount propagation or procfs view would silently weaken the jail.
+        let working_directory = match mode {
+            ChildMode::Run(_) => Some(sandbox::WorkingDirectory::capture()?),
+            ChildMode::Hold => None,
+        };
+        let runtime_root = std::fs::canonicalize(session::runtime_root())
+            .context("resolving session-state mount target")?;
+        // cwd is a filesystem reference, not an fd closed by close_range. Discard it
+        // before overmounting anything; the holder must never retain it either.
+        std::env::set_current_dir("/").context("discarding inherited working directory")?;
+        mount::init_namespace().context("making the mount namespace private")?;
+        mount::procfs(Path::new("/proc")).context("mounting namespace-local procfs")?;
 
-    // Session state must never be writable by a command inside a persistent
-    // tunnel. Mask a custom runtime root even when host socket sharing is opted in.
-    if runtime_root.is_dir() {
+        // Session state must never be writable by a command inside a persistent
+        // tunnel. Mask a custom runtime root even when host socket sharing is opted in.
         mount::tmpfs(&runtime_root, 0o700).context("masking vpnavitus session state")?;
-    }
-    if !iso.share_host_sockets && Path::new("/run").is_dir() {
-        mount::tmpfs(Path::new("/run"), 0o755).context("masking host runtime sockets")?;
-    }
-    if !iso.no_private_tmp {
-        mount::tmpfs(Path::new("/tmp"), 0o1777).context("mounting private /tmp")?;
-    }
+        if !iso.share_host_sockets && Path::new("/run").is_dir() {
+            mount::tmpfs(Path::new("/run"), 0o755).context("masking host runtime sockets")?;
+        }
+        if !iso.no_private_tmp {
+            mount::tmpfs(Path::new("/tmp"), 0o1777).context("mounting private /tmp")?;
+        }
 
-    user::setgroups(false)?;
-    user::uid_map(uid, uid)?;
-    user::gid_map(gid, gid)?;
+        user::setgroups(false)?;
+        user::uid_map(uid, uid)?;
+        user::gid_map(gid, gid)?;
 
-    // Keep the resolv.conf temp file alive for the lifetime of the child.
-    let _resolv_guard = setup_resolv_conf(config, !iso.share_host_sockets)?;
+        // Keep the resolv.conf temp file alive for the lifetime of the child.
+        let _resolv_guard = setup_resolv_conf(config, !iso.share_host_sockets)?;
+        if let Some(directory) = working_directory {
+            directory.restore()?;
+        }
 
-    let lo = netlink::get_index(LOOPBACK_DEVICE)?;
-    netlink::add_address(lo, IpAddr::V4(Ipv4Addr::LOCALHOST), 8)?;
-    netlink::add_address(lo, IpAddr::V6(Ipv6Addr::LOCALHOST), 128)?;
-    netlink::set_up(lo)?;
+        let lo = netlink::get_index(LOOPBACK_DEVICE)?;
+        netlink::add_address(lo, IpAddr::V4(Ipv4Addr::LOCALHOST), 8)?;
+        netlink::add_address(lo, IpAddr::V6(Ipv6Addr::LOCALHOST), 128)?;
+        netlink::set_up(lo)?;
 
-    let tun = tun::create(DEVICE_NAME)?;
-    let tun_index = netlink::get_index(DEVICE_NAME)?;
-    for cidr in &config.interface.addresses {
-        netlink::add_address(tun_index, cidr.addr, cidr.prefix_len)?;
-    }
-    let mtu = config.interface.mtu.unwrap_or(DEFAULT_MTU);
-    netlink::set_mtu(tun_index, mtu)?;
-    netlink::set_up(tun_index)?;
-    for cidr in &config.peer.allowed_ips {
-        let af = match cidr.addr {
-            IpAddr::V4(_) => AddressFamily::Inet,
-            IpAddr::V6(_) => AddressFamily::Inet6,
-        };
-        let dest = if cidr.prefix_len == 0 {
-            None
-        } else {
-            Some((cidr.addr, cidr.prefix_len))
-        };
-        netlink::add_route(tun_index, af, dest)?;
-    }
-    debug!(
-        "configured {DEVICE_NAME} (mtu {mtu}) and {} route(s)",
-        config.peer.allowed_ips.len()
-    );
+        let tun = tun::create(DEVICE_NAME)?;
+        let tun_index = netlink::get_index(DEVICE_NAME)?;
+        for cidr in &config.interface.addresses {
+            netlink::add_address(tun_index, cidr.addr, cidr.prefix_len)?;
+        }
+        let mtu = config.interface.mtu.unwrap_or(DEFAULT_MTU);
+        netlink::set_mtu(tun_index, mtu)?;
+        netlink::set_up(tun_index)?;
+        for cidr in &config.peer.allowed_ips {
+            let af = match cidr.addr {
+                IpAddr::V4(_) => AddressFamily::Inet,
+                IpAddr::V6(_) => AddressFamily::Inet6,
+            };
+            let dest = if cidr.prefix_len == 0 {
+                None
+            } else {
+                Some((cidr.addr, cidr.prefix_len))
+            };
+            netlink::add_route(tun_index, af, dest)?;
+        }
+        debug!(
+            "configured {DEVICE_NAME} (mtu {mtu}) and {} route(s)",
+            config.peer.allowed_ips.len()
+        );
 
-    caps::clear(None, CapSet::Permitted)?;
-    caps::clear(None, CapSet::Effective)?;
-    caps::clear(None, CapSet::Inheritable)?;
-    caps::clear(None, CapSet::Ambient)?;
-    debug!("dropped all capabilities");
+        caps::clear(None, CapSet::Permitted)?;
+        caps::clear(None, CapSet::Effective)?;
+        caps::clear(None, CapSet::Inheritable)?;
+        caps::clear(None, CapSet::Ambient)?;
+        debug!("dropped all capabilities");
 
+        // Pin namespace handles before becoming nondumpable: owner-side management
+        // cannot traverse the holder's /proc/<pid>/ns directory afterwards.
+        let namespaces = handles::Handles::capture()?;
+
+        // Harden both Run and Hold before handing off descriptors: once the parent
+        // receives them, it may publish a persistent session and accept exec calls.
+        sandbox::protect_process_memory()?;
+        sandbox::install_command_filter(iso.share_host_sockets)?;
+        Ok((tun, namespaces, _resolv_guard))
+    })();
+    let (tun, namespaces, _resolv_guard) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let mut message = vec![0u8];
+            message.extend(format!("{error:#}").bytes().take(MAX_SETUP_ERROR));
+            let _ = parent.send(&message);
+            return Err(error);
+        }
+    };
+    let mut descriptors = vec![tun.as_raw_fd()];
+    descriptors.extend(namespaces.raw_fds());
     parent
-        .send_with_fd(&[0u8; 1], &[tun.as_raw_fd()])
-        .context("sending TUN fd to parent")?;
+        .send_with_fd(&[1u8; 1], &descriptors)
+        .context("sending TUN and namespace fds to parent")?;
+    drop(namespaces);
     drop(tun);
 
     // Block until the parent reports the tunnel is up (fail-closed startup gate).
@@ -249,7 +284,6 @@ fn child_main(
 
     match mode {
         ChildMode::Run(cmd) => {
-            sandbox::install_command_filter(iso.share_host_sockets)?;
             let mut command = Command::new(&cmd[0]);
             command.args(&cmd[1..]);
             sandbox::sanitize_command_environment(&mut command, iso.share_host_sockets);
@@ -315,18 +349,58 @@ fn spawn_isolated(config: &Config, iso: &IsoArgs, mode: ChildMode) -> Result<Spa
     })?;
     drop(parent);
 
-    let mut msg = [0u8; 1];
-    let mut fds = [-1; 1];
-    let (_, nfds) = child
-        .recv_with_fd(&mut msg, &mut fds)
-        .context("receiving TUN fd from child")?;
-    if nfds != 1 || fds[0] < 0 {
-        bail!("did not receive a valid TUN fd from the child");
-    }
-    let tun_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // Datagram sockets do not report EOF when setup fails. Bound the wait so a
+    // rejected cwd or failed hardening operation returns an error, not a hang.
+    let receive_fds = || -> Result<(OwnedFd, handles::Handles)> {
+        child.set_read_timeout(Some(SETUP_TIMEOUT))?;
+        let mut msg = [0u8; 1 + MAX_SETUP_ERROR];
+        let mut fds = [-1; 1 + handles::COUNT];
+        let (n, nfds) = child
+            .recv_with_fd(&mut msg, &mut fds)
+            .context("receiving setup descriptors (namespace setup timeout)")?;
+        // Own every delivered descriptor immediately, including on errors.
+        let received: Vec<OwnedFd> = fds
+            .iter()
+            .copied()
+            .filter(|fd| *fd >= 0)
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+            .collect();
+        if nfds == 0 && n > 0 && msg[0] == 0 {
+            bail!(
+                "isolated setup failed: {}",
+                String::from_utf8_lossy(&msg[1..n])
+            );
+        }
+        if n != 1 || msg[0] != 1 || nfds != fds.len() || received.len() != fds.len() {
+            bail!("did not receive the complete setup descriptor set");
+        }
+        for fd in &received {
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("protecting received descriptors");
+            }
+        }
+        let mut received = received.into_iter();
+        let tun_fd = received
+            .next()
+            .ok_or_else(|| anyhow!("missing TUN descriptor"))?;
+        let namespaces = handles::Handles::from_received(received.collect())?;
+        child.set_read_timeout(None)?;
+        Ok((tun_fd, namespaces))
+    };
+    let (tun_fd, namespaces) = match receive_fds() {
+        Ok(fds) => fds,
+        Err(error) => {
+            // This direct child has not been reaped, so its PID cannot be reused.
+            let _ = signal::kill(pid, Signal::SIGKILL);
+            let _ = wait::waitpid(pid, None);
+            return Err(error);
+        }
+    };
     Ok(Spawned {
         pid,
         tun_fd,
+        namespaces,
         child_sock: child,
     })
 }
@@ -397,7 +471,7 @@ fn cmd_up(a: UpArgs) -> Result<ExitCode> {
         let holder_live = session::process_matches(
             existing.holder_pid,
             existing.holder_start_time,
-            Some(existing.netns_id),
+            existing.holder_netns_check(),
         );
         let daemon_live =
             session::process_matches(existing.daemon_pid, existing.daemon_start_time, None);
@@ -429,6 +503,12 @@ fn cmd_up(a: UpArgs) -> Result<ExitCode> {
                 println!("  run commands with:  vpnavitus exec {} -- <cmd>", a.name);
                 Ok(ExitCode::SUCCESS)
             } else {
+                let mut detail = String::new();
+                rd.read_to_string(&mut detail)
+                    .context("reading daemon setup failure")?;
+                if !detail.is_empty() {
+                    bail!("tunnel `{}` failed to come up: {}", a.name, detail.trim());
+                }
                 bail!(
                     "tunnel `{}` failed to come up; see {}",
                     a.name,
@@ -454,6 +534,9 @@ fn run_daemon(name: &str, config: &Config, iso: &IsoArgs, ready_pipe: OwnedFd) -
     let fail = |pipe: &mut File, holder: Option<Pid>, e: anyhow::Error| -> i32 {
         error!("failed to bring up tunnel `{name}`: {e:#}");
         let _ = pipe.write_all(&[0u8]);
+        // Cleanup removes the session log; preserve the actionable cause for
+        // the foreground caller rather than pointing at a deleted log file.
+        let _ = pipe.write_all(format!("{e:#}\n").as_bytes());
         if let Some(pid) = holder {
             // This is our direct, unreaped child, so its PID cannot be reused until
             // waitpid below reaps it.
@@ -484,10 +567,11 @@ fn run_daemon(name: &str, config: &Config, iso: &IsoArgs, ready_pipe: OwnedFd) -
         Ok(value) => value,
         Err(e) => return fail(&mut pipe, Some(holder_pid), e),
     };
-    let netns_id = match session::netns_id_of(holder_pid.as_raw()) {
-        Ok(id) => id,
+    let namespaces = match sp.namespaces.records() {
+        Ok(records) => records,
         Err(e) => return fail(&mut pipe, Some(holder_pid), e),
     };
+    let netns_id = namespaces.inodes[handles::NET];
     if let Err(e) = session::write_state(
         name,
         &session::State {
@@ -496,7 +580,9 @@ fn run_daemon(name: &str, config: &Config, iso: &IsoArgs, ready_pipe: OwnedFd) -
             daemon_pid,
             daemon_start_time,
             netns_id,
+            namespaces: Some(namespaces),
             share_host_sockets: iso.share_host_sockets,
+            share_ipc: iso.share_ipc,
             endpoint: config.peer.endpoint.clone(),
         },
     ) {
@@ -522,7 +608,7 @@ fn cmd_down(name: &str) -> Result<ExitCode> {
     let holder = session::try_open_verified_process(
         state.holder_pid,
         state.holder_start_time,
-        Some(state.netns_id),
+        state.holder_netns_check(),
     )?;
 
     // Open and validate both pidfds before signalling either process. Stale or
@@ -554,54 +640,38 @@ fn cmd_down(name: &str) -> Result<ExitCode> {
 fn cmd_exec(a: ExecArgs) -> Result<ExitCode> {
     session::validate_name(&a.name)?;
     let state = session::read_state(&a.name)?;
-    let holder_handle = session::open_verified_process(
-        state.holder_pid,
-        state.holder_start_time,
-        Some(state.netns_id),
-    )
-    .with_context(|| format!("the namespace holder for `{}` is not running", a.name))?;
+    let records = state.namespaces.as_ref().ok_or_else(|| {
+        anyhow!(
+            "tunnel `{}` predates pinned namespace handles; run down and recreate it",
+            a.name
+        )
+    })?;
+    let holder_handle =
+        session::open_verified_process(state.holder_pid, state.holder_start_time, None)
+            .with_context(|| format!("the namespace holder for `{}` is not running", a.name))?;
     let daemon_handle =
         session::open_verified_process(state.daemon_pid, state.daemon_start_time, None)
             .with_context(|| format!("the datapath for `{}` is not running", a.name))?;
 
-    let base = format!("/proc/{}/ns", state.holder_pid);
-    let open = |ns: &str| File::open(format!("{base}/{ns}"));
-
-    // Join the user namespace first (grants capabilities in it), then the rest.
-    let userns = open("user").context("opening user namespace")?;
-    let netns = open("net").context("opening network namespace")?;
-    let mntns = open("mnt").context("opening mount namespace")?;
-    let pidns = open("pid").context("opening pid namespace")?;
-    let ipcns = open("ipc").ok();
-    let utsns = open("uts").ok();
-
-    // Verify the namespace we are about to join is the one recorded at `up` time.
-    // We stat the already-open fd rather than the path, so a PID recycled between
-    // the check and the setns cannot swap the target underneath us. Without this,
-    // a stale or tampered state file would silently run the command in another
-    // process's namespaces — e.g. a different tunnel, or none at all.
-    let actual = std::os::unix::fs::MetadataExt::ino(&netns.metadata().context("stat netns fd")?);
-    if actual != state.netns_id {
-        bail!(
-            "tunnel `{}` does not match its recorded namespace (expected netns {}, found {}); \
-             the session likely died and its PID was reused. Run `vpnavitus down {0}`.",
-            a.name,
-            state.netns_id,
-            actual
-        );
+    let namespaces = handles::Handles::reopen(state.daemon_pid, records)?;
+    // The paths above use a numeric daemon PID. Recheck the original pidfds
+    // after opening and validating all namespace identities, before joining any.
+    daemon_handle.ensure_running()?;
+    holder_handle.ensure_running()?;
+    let ns = &namespaces.files;
+    sched::setns(&ns[handles::USER], CloneFlags::CLONE_NEWUSER)
+        .context("joining user namespace")?;
+    if !state.share_ipc {
+        sched::setns(&ns[handles::UTS], CloneFlags::CLONE_NEWUTS)
+            .context("joining UTS namespace")?;
+        sched::setns(&ns[handles::IPC], CloneFlags::CLONE_NEWIPC)
+            .context("joining IPC namespace")?;
     }
-
-    sched::setns(&userns, CloneFlags::CLONE_NEWUSER).context("joining user namespace")?;
-    if let Some(f) = &utsns {
-        let _ = sched::setns(f, CloneFlags::CLONE_NEWUTS);
-    }
-    if let Some(f) = &ipcns {
-        let _ = sched::setns(f, CloneFlags::CLONE_NEWIPC);
-    }
-    sched::setns(&netns, CloneFlags::CLONE_NEWNET).context("joining network namespace")?;
-    sched::setns(&mntns, CloneFlags::CLONE_NEWNS).context("joining mount namespace")?;
+    sched::setns(&ns[handles::NET], CloneFlags::CLONE_NEWNET)
+        .context("joining network namespace")?;
+    sched::setns(&ns[handles::MNT], CloneFlags::CLONE_NEWNS).context("joining mount namespace")?;
     // setns(pid) does not move us; children we fork will be in the pid namespace.
-    sched::setns(&pidns, CloneFlags::CLONE_NEWPID).context("joining pid namespace")?;
+    sched::setns(&ns[handles::PID], CloneFlags::CLONE_NEWPID).context("joining pid namespace")?;
 
     // Drop capabilities so the joined command cannot reconfigure the tunnel.
     caps::clear(None, CapSet::Permitted)?;
@@ -612,12 +682,7 @@ fn cmd_exec(a: ExecArgs) -> Result<ExitCode> {
     // Namespace fds must be dropped before close_range: closing an OwnedFd behind
     // its back and then reusing that number could make its destructor close an
     // unrelated command fd later.
-    drop(userns);
-    drop(netns);
-    drop(mntns);
-    drop(pidns);
-    drop(ipcns);
-    drop(utsns);
+    drop(namespaces);
     drop(holder_handle);
     drop(daemon_handle);
 
@@ -646,9 +711,15 @@ fn cmd_list() -> Result<ExitCode> {
     println!("{:<20} {:<8} ENDPOINT", "NAME", "STATUS");
     for (name, st) in sessions {
         let holder_up =
-            session::process_matches(st.holder_pid, st.holder_start_time, Some(st.netns_id));
+            session::process_matches(st.holder_pid, st.holder_start_time, st.holder_netns_check());
         let daemon_up = session::process_matches(st.daemon_pid, st.daemon_start_time, None);
-        let status = if holder_up && daemon_up { "up" } else { "dead" };
+        let status = if !holder_up || !daemon_up {
+            "dead"
+        } else if st.namespaces.is_none() {
+            "legacy"
+        } else {
+            "up"
+        };
         println!("{name:<20} {status:<8} {}", st.endpoint);
     }
     Ok(ExitCode::SUCCESS)

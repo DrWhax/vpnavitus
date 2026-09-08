@@ -54,6 +54,13 @@ Each persistent tunnel has a separate network namespace and process identity.
 Session state is hidden from jailed commands, validated on every access, and
 processes are signalled through verified pidfds.
 
+`run` reopens its working directory after mount isolation and refuses to start
+if that directory was masked, removed, or replaced. Launch from an unmasked
+directory in that case. Persistent holders keep `/` as their working directory.
+Recreate persistent sessions after upgrading: `exec` rejects sessions without
+the new daemon-pinned namespace handles. Complete older identity records remain
+usable by `down` for teardown.
+
 ### Host-socket compatibility
 
 Strict mode is the default. It masks host runtime directories, removes common
@@ -79,6 +86,8 @@ FD closure, the network namespace, or WireGuard routing controls.
 
 - The child enters new user, network, mount, PID, IPC, and UTS namespaces.
 - Security-defining mount setup is mandatory: failures stop before command exec.
+- Inherited cwd references are discarded before masking; `run` restores only a
+  freshly opened directory with the original filesystem identity.
 - The jail exposes only `lo` and `wg0`; no veth, bridge, or physical NIC exists.
 - Interface addresses use `NOPREFIXROUTE`; routes come only from `AllowedIPs`.
 - The datapath checks outbound destinations and authenticated inbound sources
@@ -90,22 +99,33 @@ FD closure, the network namespace, or WireGuard routing controls.
 - All non-stdio inherited descriptors are closed before command execution.
 - Capabilities are cleared, `PR_SET_NO_NEW_PRIVS` is set, and seccomp blocks
   namespace re-entry and, in strict mode, non-IP host socket families and
-  io_uring.
+  io_uring. These restrictions cover persistent holders as well as commands.
+- Namespace init processes are made nondumpable before TUN handoff, protecting
+  their memory from capability-less jailed peers. Rootless management uses
+  daemon-pinned namespace descriptors whose types and identities are validated;
+  those descriptors are closed before command execution.
 
 The direct IP topology remains fail-closed if the datapath exits: the TUN closes
 and there is no fallback interface or route.
 
 ## Testing
 
-Linux only:
+Linux only.
 
 ```sh
+cargo test --locked
 bash test/leak_test.sh                 # IPv4, DNS, TunnelCrack, kill switch
 bash test/ipv6_leak_test.sh            # vpwns IPv6 and dual-stack checks
 bash test/security_test.sh             # namespace, seccomp, pidfd, state attacks
 bash test/hardening_test.sh            # AF_UNIX, inherited FD, AllowedIPs regressions
 bash test/cve_2019_14899_test.sh        # tunnel-IP probe with positive control
 ```
+
+`test/lifecycle_test.sh` additionally checks rootless lifecycle, holder policy,
+working-directory handling, descriptor closure, IPv4/IPv6 connectivity, and
+existing-client failure after datapath termination against a controlled peer.
+Supply `CONF`, `PEER_URL_V4`, and `PEER_URL_V6`; it creates no interfaces or host
+policy and should run inside a disposable outer network namespace.
 
 The dependency graph is committed in `Cargo.lock`; build with `--locked` and
 run `cargo audit` when updating it. `netlink-packet-core` 0.8.2 is vendored with

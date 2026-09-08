@@ -6,10 +6,14 @@
 //! opt-in deliberately skips only that part of the filter; nested user namespaces
 //! remain blocked.
 
+use std::fs::OpenOptions;
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
 use std::process::Command;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use nix::libc;
 
 const SECCOMP_DATA_NR: u32 = 0;
@@ -82,6 +86,64 @@ fn push_deny_arg_mask(
     filters.push(stmt(BPF_ALU_AND_K, mask));
     filters.push(jump(BPF_JMP_JEQ_K, 0, 1, 0));
     filters.push(stmt(BPF_RET_K, errno_action(errno)));
+}
+
+/// A working directory's identity, without retaining a directory descriptor.
+/// Reopen it in the completed mount view rather than carrying a cwd underneath
+/// a security-defining overmount into the command.
+pub struct WorkingDirectory {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl WorkingDirectory {
+    pub fn capture() -> Result<Self> {
+        let path = std::env::current_dir().context("resolving command working directory")?;
+        let metadata = std::fs::metadata(".").context("stat command working directory")?;
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    pub fn restore(&self) -> Result<()> {
+        // Discard the old cwd even if reopening or validation fails. O_PATH
+        // permits searchable directories that do not grant directory read access.
+        std::env::set_current_dir("/").context("discarding inherited working directory")?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&self.path)
+            .with_context(|| format!("reopening working directory {}", self.path.display()))?;
+        let metadata = directory
+            .metadata()
+            .context("stat reopened working directory")?;
+        if metadata.dev() != self.device || metadata.ino() != self.inode {
+            bail!(
+                "working directory {} was masked or replaced; launch from an unmasked directory",
+                self.path.display()
+            );
+        }
+        // Use the validated descriptor so a pathname change between validation
+        // and chdir cannot redirect the command. It is closed on return.
+        if unsafe { libc::fchdir(directory.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error()).context("entering validated working directory");
+        }
+        Ok(())
+    }
+}
+
+/// Protect the namespace init's memory from capability-less jailed peers.
+/// Rootless management uses namespace descriptors pinned in the daemon, not
+/// the holder's now-inaccessible procfs links. Do not grant jailed peers tracing
+/// capabilities to compensate for nondumpability.
+pub fn protect_process_memory() -> Result<()> {
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error()).context("making namespace init nondumpable");
+    }
+    Ok(())
 }
 
 /// Remove environment variables that name common host IPC endpoints.
@@ -214,4 +276,106 @@ pub fn close_inherited_fds() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixDatagram;
+
+    const CASE_ENV: &str = "VPNAVITUS_GUARD_TEST_CASE";
+
+    // cwd and dumpability are process-wide; seccomp is irreversible. Each case
+    // runs in a fresh test process, never in the shared cargo-test process.
+    #[test]
+    fn isolation_guards() {
+        for case in [
+            "cwd-preserved",
+            "cwd-replaced",
+            "cwd-missing",
+            "strict",
+            "compat",
+        ] {
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "sandbox::tests::guard_subprocess", "--nocapture"])
+                .env(CASE_ENV, case)
+                .output()
+                .expect("start isolated guard test");
+            assert!(
+                output.status.success(),
+                "{case}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn guard_subprocess() {
+        let Ok(case) = std::env::var(CASE_ENV) else {
+            return;
+        };
+        if case.starts_with("cwd-") {
+            let temp = tempfile::tempdir().expect("test directory");
+            let path = temp.path().join("cwd");
+            std::fs::create_dir(&path).expect("create cwd");
+            std::env::set_current_dir(&path).expect("enter cwd");
+            let saved = WorkingDirectory::capture().expect("capture cwd");
+            std::env::set_current_dir("/").expect("leave cwd");
+            match case.as_str() {
+                "cwd-preserved" => {
+                    // Reopening must not require directory read permission.
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o111))
+                        .expect("make cwd searchable only");
+                    saved.restore().expect("restore unchanged cwd");
+                    assert_eq!(std::env::current_dir().expect("restored cwd"), path);
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                        .expect("restore permissions");
+                }
+                "cwd-replaced" => {
+                    std::fs::rename(&path, temp.path().join("old")).expect("move original cwd");
+                    std::fs::create_dir(&path).expect("replacement directory");
+                    assert!(saved.restore().is_err(), "replacement cwd must be rejected");
+                    assert_eq!(
+                        std::env::current_dir().expect("safe cwd"),
+                        PathBuf::from("/")
+                    );
+                }
+                "cwd-missing" => {
+                    std::fs::remove_dir(&path).expect("remove cwd");
+                    assert!(saved.restore().is_err(), "missing cwd must be rejected");
+                    assert_eq!(
+                        std::env::current_dir().expect("safe cwd"),
+                        PathBuf::from("/")
+                    );
+                }
+                _ => panic!("unknown guard case"),
+            }
+            std::env::set_current_dir("/").expect("leave temporary directory");
+        } else {
+            assert!(matches!(case.as_str(), "strict" | "compat"));
+            protect_process_memory().expect("protect holder memory");
+            install_command_filter(case == "compat").expect("install holder filter");
+            assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) },
+                1
+            );
+            assert_eq!(unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) }, 2);
+            // No host endpoint is contacted: this checks only local creation.
+            let pair = UnixDatagram::pair();
+            if case == "strict" {
+                assert_eq!(
+                    pair.expect_err("strict socketpair denial").raw_os_error(),
+                    Some(libc::EACCES)
+                );
+            } else {
+                assert!(
+                    pair.is_ok(),
+                    "explicit socket compatibility remains available"
+                );
+            }
+        }
+    }
 }

@@ -102,9 +102,9 @@ chmod 600 "$RT/evil/state"
 evilout=$(timeout 15 "$BIN" -l error exec evil -- curl -s --max-time 5 "http://${EXTERNAL_IP}/" 2>&1)
 evilrc=$?
 if [[ $evilrc -ne 0 ]] \
-   && grep -qiE 'joining user namespace|Operation not permitted|EPERM' <<<"$evilout" \
+   && grep -qiE 'joining user namespace|Operation not permitted|EPERM|predates pinned namespace handles' <<<"$evilout" \
    && ! grep -qi '<html' <<<"$evilout"; then
-  ok "exec validated state but refused the foreign user namespace (rc=$evilrc)"
+  ok "exec refused foreign or legacy session state (rc=$evilrc)"
 else
   bad "foreign-state rejection was absent or inconclusive: $evilout"
 fi

@@ -62,17 +62,34 @@ than falling back silently.
 
 The session runtime directory is masked inside every jail. In strict mode `/run`
 is additionally replaced with a private tmpfs. Common IPC environment variables
-are removed.
+are removed. Before overmounting paths, the child discards its inherited cwd.
+A one-shot command reopens its original cwd in the completed mount view and
+requires the original device/inode identity; a covered or replaced directory is
+rejected. Persistent holders retain `/`, not a reference underneath a mask.
 
-Immediately before command execution vpnavitus:
+After setup, before handing the TUN to the parent, both one-shot namespace init
+and persistent holders become nondumpable and receive `no_new_privs` and the
+socket/namespace seccomp policy. Thus a published session cannot expose an
+unhardened holder. The child opens its namespace handles before becoming
+nondumpable, then transfers them with the TUN only after both hardening steps
+succeed. The daemon retains those
+handles for rootless management; it does not reopen the holder's now-inaccessible
+procfs namespace links. Jailed commands receive none of these descriptors and
+must not be granted tracing capabilities.
 
-1. drops all capability sets;
-2. closes every inherited descriptor above stderr;
-3. sets `PR_SET_NO_NEW_PRIVS`;
-4. installs a seccomp filter that denies `setns`, nested user namespaces, and
-   `clone3` fallback ambiguity; and
-5. in strict mode, permits only IP, netlink, and local kernel-crypto socket
-   families, denies `socketpair`, and disables io_uring syscall bypasses.
+The command boundary additionally guarantees:
+
+- empty permitted, effective, inheritable, and ambient capability sets;
+- closure of every inherited descriptor above stderr;
+- `PR_SET_NO_NEW_PRIVS` and a seccomp filter denying `setns`, nested user
+  namespaces, and `clone3` fallback ambiguity; and
+- in strict mode, only IP, netlink, and local kernel-crypto socket families,
+  with `socketpair` and io_uring syscall bypasses denied.
+
+Namespace setup errors are forwarded over the control socket with a bounded
+diagnostic payload. A receive timeout also covers exits without a diagnostic;
+failed setup is terminated and reaped instead of leaving the launcher blocked
+forever on a datagram receive.
 
 The seccomp filter currently supports x86_64 and aarch64 Linux. On x86_64 it
 rejects x32-tagged syscall numbers before applying native syscall comparisons.
@@ -129,16 +146,38 @@ UID-owned private files, are written mode 0600, and are published atomically.
 All read/list/remove paths perform validation.
 
 State records holder and daemon PIDs, `/proc/<pid>/stat` start times, and the
-holder netns inode. Per-session lifecycle locks serialize competing `up`/`down`
-operations. Before `exec`, `list`, or `down`, vpnavitus opens a pidfd and
-verifies the recorded identity. `down` signals only through verified pidfds, so a
-stale PID cannot terminate a recycled same-UID process.
+holder netns inode. Format 2 additionally records the six daemon-pinned namespace
+fd numbers and inode identities, plus the explicit IPC-sharing policy. Before
+joining any namespace, `exec` validates every reopened fd's namespace type and
+inode, then rechecks the original holder and daemon pidfds to reject exit/PID
+reuse during acquisition. Namespace descriptors are closed before target exec.
+
+Per-session lifecycle locks serialize competing `up`/`down` operations. Process
+identity is verified through start times and pidfds; legacy dumpable holders
+also permit the old netns-path check. Current nondumpable holders cannot be
+inspected through that path. `down` needs only verified process handles, so it
+can stop an orphaned holder even after the daemon and its pinned fds disappear.
+It signals only through pidfds, never through a possibly recycled numeric PID.
 
 The runtime state mount is hidden inside the jail even when
 `--share-host-sockets` is used. A hostile jailed command therefore cannot replace
 a session's PID/netns tuple to redirect later `exec` calls.
 
-State written by older releases is rejected and the session must be recreated.
+State written in the older, incomplete identity format is rejected. Complete
+legacy identity records remain readable for `down`, but `exec` requires format 2
+and its pinned namespace records. Recreate old sessions after upgrading: process
+restrictions are not retroactive.
+
+### Focused hardening regressions
+
+`cargo test --locked` uses fresh subprocesses for cwd identity checks and
+irreversible dumpability/seccomp checks. It does not exercise peer tracing or
+construct an escape payload. `test/lifecycle_test.sh` checks a newly created
+holder's policy, normal rootless `exec`/`list`/`down`, masked-cwd rejection,
+compatibility mode, descriptor closure, distinct session namespaces, IPv4/IPv6
+connectivity, and existing-client failure after datapath termination. Run it in a
+disposable outer network namespace; the script itself changes no host network
+configuration. These checks are regression evidence, not proof of leak freedom.
 
 ## 5. Dependency integrity
 
