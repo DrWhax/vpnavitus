@@ -15,3 +15,6 @@ jobs:
 
       - name: Build
         run: cargo build --locked
+
+      - name: Unit tests and isolated hardening checks
+        run: cargo test --locked
